@@ -4,7 +4,49 @@ import torch
 import torch.nn as nn
 
 import poseigen_seaside.basics as se
-import poseigen_trident.utils as tu
+import trident_x.utils as tu
+
+
+class _ChannelsLastNorm2d(nn.Module):
+    def __init__(self, norm: nn.Module) -> None:
+        super().__init__()
+        self.norm = norm
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.norm(x.movedim(1, -1)).movedim(-1, 1)
+
+
+def _validate_norm_options(norm, order):
+    if norm not in (None, "batch", "rms", "layer"):
+        raise ValueError("norm must be None, 'batch', 'rms', or 'layer'.")
+    if order not in ("before", "after"):
+        raise ValueError("order must be 'before' or 'after'.")
+
+
+def _norm_layer(norm, channels):
+    if norm is None:
+        return None
+    if norm == "batch":
+        return nn.BatchNorm2d(channels)
+    if norm == "rms":
+        return _ChannelsLastNorm2d(nn.RMSNorm(channels))
+    return _ChannelsLastNorm2d(nn.LayerNorm(channels))
+
+
+def _norm_activation_layers(norm, order, channels, activation):
+    norm_layer = _norm_layer(norm, channels)
+    layers = []
+    if order == "before":
+        if norm_layer is not None:
+            layers.append(norm_layer)
+        if activation is not None:
+            layers.append(activation)
+    else:
+        if activation is not None:
+            layers.append(activation)
+        if norm_layer is not None:
+            layers.append(norm_layer)
+    return layers
 
 
 ######################################################################################################
@@ -21,8 +63,10 @@ def Prong_X(dim_i = (300, 200, 1), dim_f = (20, 1, 1),
             ck_grouped = False,
 
             activations = nn.ReLU(), activation_f = None,
-            batchnorm = 'before', dropout = None, bias = True,
+            norm: str | None = 'batch', order: str = 'before', dropout = None, bias = True,
             out = False): 
+
+    _validate_norm_options(norm, order)
     
     #25.01.22 Took off reflect because its bs. 
 
@@ -168,11 +212,7 @@ def Prong_X(dim_i = (300, 200, 1), dim_f = (20, 1, 1),
                                 groups = num_groups, 
                                 padding='valid', bias = bias, stride = (1,ss)))
 
-        lays_ex = []
-
-        if batchnorm == 'before': lays_ex.append(nn.BatchNorm2d(cfs[i+1]))
-        if activations is not None: lays_ex.append(activations)
-        if batchnorm == 'after': lays_ex.append(nn.BatchNorm2d(cfs[i+1]))
+        lays_ex = _norm_activation_layers(norm, order, cfs[i+1], activations)
         if dropout > 0:  lays_ex.append(nn.Dropout2d(dropout))
 
         if out and i == mods - 1: pass
@@ -193,7 +233,7 @@ Prong_X_args = {'dim_i': (300, 200, 1), 'dim_f': (20, 1, 1),
                 'ck_grouped': False,
                 
                 'activations': nn.ReLU(), 'activation_f': None,
-                'batchnorm': 'before', 'dropout': None, 'bias': True,
+                'norm': 'batch', 'order': 'before', 'dropout': None, 'bias': True,
                 'out': False}
 
 ######################################################################################################
@@ -345,9 +385,10 @@ def Prong_Y(dim_i = (300, 200, 1), dim_f = (20, 1, 1),
             pool_k2s = 1, pool_func = nn.MaxPool2d, actb4pool = True,
             
             activations = nn.ReLU(), activation_f = None,
-            batchnorm = 'before', dropout = None, bias = True,
+            norm: str | None = 'batch', order: str = 'before', dropout = None, bias = True,
             out = False): 
 
+    _validate_norm_options(norm, order)
 
     #CHANGED TO HAVE DROP OUT BEFORE THE CONV!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 
@@ -411,9 +452,7 @@ def Prong_Y(dim_i = (300, 200, 1), dim_f = (20, 1, 1),
         lays_ex = []
 
         if actb4pool: 
-            if batchnorm == 'before': lays_ex.append(nn.BatchNorm2d(cfs[i+1]))
-            if activations != None: lays_ex.append(activations)
-            if batchnorm == 'after': lays_ex.append(nn.BatchNorm2d(cfs[i+1]))
+            lays_ex.extend(_norm_activation_layers(norm, order, cfs[i+1], activations))
             
         if pks[i] > 1:    
             pool_layer = pool_func(kernel_size = (pks[i], 1), stride = (pss[i], 1),
@@ -421,9 +460,7 @@ def Prong_Y(dim_i = (300, 200, 1), dim_f = (20, 1, 1),
             lays_ex.append(pool_layer)
         
         if actb4pool == False: 
-            if batchnorm == 'before': lays_ex.append(nn.BatchNorm2d(cfs[i+1]))
-            if activations != None: lays_ex.append(activations)
-            if batchnorm == 'after': lays_ex.append(nn.BatchNorm2d(cfs[i+1]))
+            lays_ex.extend(_norm_activation_layers(norm, order, cfs[i+1], activations))
         
         if ((i == 0) and skip_first_ck): lays_ex = [pool_layer]
 
@@ -445,7 +482,7 @@ Prong_Y_arg = {'dim_i': (300, 200, 1), 'dim_f': (20, 1, 1),
                 'pool_k2s': 1, 'pool_func': nn.MaxPool2d, 'actb4pool': True,
                 
                 'activations': nn.ReLU(), 'activation_f': None,
-                'batchnorm': 'before', 'dropout': None, 'bias': True,
+                'norm': 'batch', 'order': 'before', 'dropout': None, 'bias': True,
                 'out': False}
 
 
@@ -477,8 +514,10 @@ def Prong_Z(dim_i = (20, 1, 1), dim_f = (1, 200, 1),
             smooth_k = None, 
 
             activations = nn.ReLU(), activation_f = None,
-            batchnorm = 'before', dropout = None, bias = True,
+            norm: str | None = 'batch', order: str = 'before', dropout = None, bias = True,
             out = False): 
+
+    _validate_norm_options(norm, order)
 
     if smooth_k == None or smooth_k == 0: smooth_k = 1
     dfl = dim_f[1] + smooth_k - 1
@@ -497,11 +536,7 @@ def Prong_Z(dim_i = (20, 1, 1), dim_f = (1, 200, 1),
                                             stride = (ts, 1), bias = bias)
         layers.append(tconv_layer)
 
-        lays_ex = []
-
-        if batchnorm == 'before': lays_ex.append(nn.BatchNorm2d(cfs[i+1]))
-        if activations != None: lays_ex.append(activations)
-        if batchnorm == 'after': lays_ex.append(nn.BatchNorm2d(cfs[i+1]))
+        lays_ex = _norm_activation_layers(norm, order, cfs[i+1], activations)
         if dropout > 0: lays_ex.append(nn.Dropout2d(dropout))
 
         if out and i == mods - 1: pass
@@ -533,7 +568,7 @@ def Prong_Z(dim_i = (20, 1, 1), dim_f = (1, 200, 1),
 #             pool_k2s = 1, pool_func = nn.MaxPool2d, actb4pool = True,
             
 #             activations = nn.ReLU(), activation_f = None,
-#             batchnorm = 'before', dropout = None, bias = True,
+#             norm = 'batch', order = 'before', dropout = None, bias = True,
 #             out = False): 
 
 #     #if mods == 0, it will go into just pooling (skips conv) 
@@ -593,9 +628,7 @@ def Prong_Z(dim_i = (20, 1, 1), dim_f = (1, 200, 1),
 #         lays_ex = []
 
 #         if actb4pool: 
-#             if batchnorm == 'before': lays_ex.append(nn.BatchNorm2d(cfs[i+1]))
-#             if activations != None: lays_ex.append(activations)
-#             if batchnorm == 'after': lays_ex.append(nn.BatchNorm2d(cfs[i+1]))
+#             lays_ex.extend(_norm_activation_layers(norm, order, cfs[i+1], activations))
             
 #         if pks[i] > 1:    
 #             pool_layer = pool_func(kernel_size = (pks[i], 1), stride = (pss[i], 1),
@@ -603,9 +636,7 @@ def Prong_Z(dim_i = (20, 1, 1), dim_f = (1, 200, 1),
 #             lays_ex.append(pool_layer)
         
 #         if actb4pool == False: 
-#             if batchnorm == 'before': lays_ex.append(nn.BatchNorm2d(cfs[i+1]))
-#             if activations != None: lays_ex.append(activations)
-#             if batchnorm == 'after': lays_ex.append(nn.BatchNorm2d(cfs[i+1]))
+#             lays_ex.extend(_norm_activation_layers(norm, order, cfs[i+1], activations))
         
 #         if dropout > 0: 
 #             lays_ex.append(nn.Dropout2d(dropout))
@@ -708,9 +739,11 @@ def Prong_W(dim_i = (1, 500, 4), dim_f = (300, 1, 1),
             actb4pool = True,
             
             activations = nn.ReLU(),
-            batchnorm = 'before', bias = True,
+            norm: str | None = 'batch', order: str = 'before', bias = True,
             skip_first_conv = False,
             ): 
+
+    _validate_norm_options(norm, order)
     
     # pk_base is an number that is added on to pk_s to determine pooling kernel size
 
@@ -758,9 +791,7 @@ def Prong_W(dim_i = (1, 500, 4), dim_f = (300, 1, 1),
         if p_k is not None: 
 
             if actb4pool and skipo is False: 
-                if batchnorm == 'before': lays_ex.append(nn.BatchNorm2d(cfs[i+1]))
-                if activations != None: lays_ex.append(activations)
-                if batchnorm == 'after': lays_ex.append(nn.BatchNorm2d(cfs[i+1]))
+                lays_ex.extend(_norm_activation_layers(norm, order, cfs[i+1], activations))
 
         
             pool_layer = pool_func(kernel_size = (p_k, 1), stride = (p_s, 1),
@@ -768,14 +799,10 @@ def Prong_W(dim_i = (1, 500, 4), dim_f = (300, 1, 1),
             lays_ex.append(pool_layer)
         
             if actb4pool == False and skipo is False: 
-                if batchnorm == 'before': lays_ex.append(nn.BatchNorm2d(cfs[i+1]))
-                if activations != None: lays_ex.append(activations)
-                if batchnorm == 'after': lays_ex.append(nn.BatchNorm2d(cfs[i+1]))
+                lays_ex.extend(_norm_activation_layers(norm, order, cfs[i+1], activations))
         
         else:
-            if batchnorm == 'before': lays_ex.append(nn.BatchNorm2d(cfs[i+1]))
-            if activations != None: lays_ex.append(activations)
-            if batchnorm == 'after': lays_ex.append(nn.BatchNorm2d(cfs[i+1]))
+            lays_ex.extend(_norm_activation_layers(norm, order, cfs[i+1], activations))
         
         layers.extend(lays_ex)
 

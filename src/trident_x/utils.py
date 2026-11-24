@@ -104,6 +104,38 @@ class WWPLayer(nn.Module):
     def forward(self, x):
         return self.func((1,2))(x)
 
+
+class take_first_pool(nn.Module):
+    """Keep the first position of each reverse-aligned L window."""
+
+    def __init__(self, kernel_size, stride=None, padding=0, ceil_mode=False):
+        super().__init__()
+        self.kernel_size = self._pair(kernel_size)
+        self.stride = self._pair(stride if stride is not None else kernel_size)
+        self.padding = self._pair(padding)
+        if any(value != 0 for value in self.padding):
+            raise ValueError("take_first_pool does not support padding.")
+        if self.kernel_size[0] != self.stride[0]:
+            raise ValueError("take_first_pool requires matching L window and stride.")
+        if self.kernel_size[1] != 1 or self.stride[1] != 1:
+            raise ValueError("take_first_pool only pools along the L dimension.")
+        self.ceil_mode = ceil_mode
+
+    @staticmethod
+    def _pair(value):
+        if isinstance(value, int):
+            return (value, value)
+        return tuple(value)
+
+    def forward(self, x):
+        if self.ceil_mode:
+            output_length = (x.shape[2] + self.stride[0] - 1) // self.stride[0]
+        else:
+            output_length = x.shape[2] // self.stride[0]
+        positions = torch.arange(output_length, device=x.device) * self.stride[0]
+        return x.index_select(2, positions)
+
+
 class FlipLayer(nn.Module):
 
     #ONLY WORKS FOR TRIDENT FORMAT: (Num, Filters, LENGTH, WIDTH)
@@ -376,6 +408,92 @@ def BatchFlipper(Xs, flips):
     return [torch.flip(X, dims = F) if F != None else X for X, F in zip(Xs, flips)]
 
 
+def _normalize_mirror(mirror, inps):
+    if mirror is None or mirror is False:
+        return None
+    if mirror is True:
+        mirror_tracks = True
+    elif isinstance(mirror, list):
+        if not mirror or any(
+            isinstance(track, (bool, np.bool_))
+            or not isinstance(track, (int, np.integer))
+            for track in mirror
+        ):
+            raise ValueError("mirror must be True, False, or a non-empty list of track indices.")
+        if len(set(mirror)) != len(mirror):
+            raise ValueError("mirror track indices must be unique.")
+        mirror_tracks = tuple(int(track) for track in mirror)
+    else:
+        raise TypeError("mirror must be True, False, None, or a list of track indices.")
+
+    for inp in inps:
+        if inp.ndim < 2:
+            raise ValueError("Mirrored inputs must have a track dimension at axis 1.")
+        if mirror_tracks is not True and any(track < 0 or track >= inp.shape[1] for track in mirror_tracks):
+            raise ValueError(
+                f"mirror track indices {mirror_tracks} are outside input track dimension {inp.shape[1]}."
+            )
+    return mirror_tracks
+
+
+def _mirror_inputs(inps, mirror_tracks):
+    if mirror_tracks is True:
+        return [-inp for inp in inps]
+
+    mirrored = []
+    for inp in inps:
+        mirrored_inp = inp.clone()
+        track_indices = torch.as_tensor(mirror_tracks, device=inp.device, dtype=torch.long)
+        mirrored_inp[:, track_indices] = -mirrored_inp[:, track_indices]
+        mirrored.append(mirrored_inp)
+    return mirrored
+
+
+def _take_examples(values, indices):
+    if values is None:
+        return None
+    if torch.is_tensor(values):
+        indices = torch.as_tensor(indices, device=values.device, dtype=torch.long)
+        return values.index_select(0, indices)
+    return values[indices]
+
+
+def _concat_examples(first, second):
+    if first is None:
+        return None
+    if torch.is_tensor(first):
+        return torch.cat((first, second), dim=0)
+    return np.concatenate((first, second), axis=0)
+
+
+def _permute_examples(values, order):
+    if values is None:
+        return None
+    return _take_examples(values, order)
+
+
+def _flip_inputs_by_sample(inps, flips, flip_flags):
+    if flip_flags is None:
+        return inps
+
+    flipped_rows = np.flatnonzero(np.asarray(flip_flags) == -1)
+    if flipped_rows.size == 0:
+        return inps
+
+    result = []
+    for inp, dims in zip(inps, flips):
+        if dims is None:
+            result.append(inp)
+            continue
+        row_indices = torch.as_tensor(flipped_rows, device=inp.device, dtype=torch.long)
+        flipped_inp = inp.clone()
+        flipped_inp[row_indices] = torch.flip(
+            inp.index_select(0, row_indices), dims=dims
+        )
+        result.append(flipped_inp)
+    return result
+
+
 def IndivFlipper(Xs, flips, indivflip): 
     #indivflip == a list of 1 or -1 to indicate whether to flip it or not
     
@@ -558,13 +676,17 @@ def TridentTrainer(
     tbatch_prop = 1.0, 
     batchsize = 128, batchsize_infer = None, opt = Adam, learningrate = 0.001, maxepochs = 20, patience = 5, 
     pathname = None, statusprints = True, returnmodel = False, pickup = False,
-    savebytrain = False,  seed = None
+    savebytrain = False,  seed = None, mirror = False,
+    OEN_train = None, OEN_groups = None, OEN_times = None
     ): 
 
     seed_used = _set_trident_seed(seed)
+    shape_warning_emitted = False
 
     '''
     Added batchsize_inter so that the batchsizes for inference can be different than training      
+    mirror=True negates every input track; a list selects input track indices.
+    Mirrored examples also negate all output tracks and are shuffled into training batches.
     '''
 
     if batchsize_infer is None: batchsize_infer = batchsize
@@ -596,6 +718,25 @@ def TridentTrainer(
 
 
     if isinstance(inps, list) is False: inps = [inps]
+    mirror_tracks = _normalize_mirror(mirror, inps)
+    if (OEN_groups is None) != (OEN_times is None):
+        raise ValueError("OEN_groups and OEN_times must be provided together.")
+    if OEN_groups is not None:
+        OEN_groups = np.asarray(OEN_groups)
+        OEN_times = np.asarray(OEN_times)
+        if (
+            OEN_groups.ndim != 1
+            or OEN_times.ndim != 1
+            or OEN_groups.size != len(out)
+            or OEN_times.size != len(out)
+        ):
+            raise ValueError(
+                "OEN_groups and OEN_times must be one-dimensional and align with out."
+            )
+    if OEN_train is not None and OEN_groups is None:
+        raise ValueError(
+            "Per-group OEN sampling requires OEN_groups and OEN_times."
+        )
 
     if metrics_mode == None: metrics_mode = loss_mode
     if smallest == None: smallest = se.metrics_smallest[metrics_mode[0]]
@@ -706,10 +847,10 @@ def TridentTrainer(
 
     def BatchData(batchidx, inps, out, out_std, out_weights, out_bind): 
         
-        inps_b = [inp[batchidx] for inp in inps]
+        inps_b = [_take_examples(inp, batchidx) for inp in inps]
         outers = []
         for outx in [out, out_std, out_weights, out_bind]: 
-            if outx is not None: outers.append(outx[batchidx])
+            if outx is not None: outers.append(_take_examples(outx, batchidx))
             else: outers.append(None)
             
         return inps_b, *outers
@@ -721,6 +862,31 @@ def TridentTrainer(
             tpack = EpochUndersampler(obs_weight, EUS, Split, indivflips, batchsize, tbatch_prop)
 
         zSplit, ztspl, ztrem, ztrange, ztbatchs, zfalip = tpack
+        ztweights = tweights
+        if OEN_train is not None:
+            sampled_indices = _sample_one_per_grouped_chunk(
+                zSplit[0], OEN_groups, OEN_times, OEN_train
+            )
+            zSplit = [sampled_indices, zSplit[1]]
+            ztspl = (
+                np.hstack([sampled_indices, sampled_indices])
+                if indivflips else sampled_indices
+            )
+            ztlength = len(ztspl)
+            ztrem = batchsize - (ztlength % batchsize)
+            ztrange = np.arange(ztlength)
+            ztbatchs = int(((ztlength + ztrem) // batchsize) * tbatch_prop)
+            zxof = ztlength // 2 if indivflips else ztbatchs
+            zfalip = np.hstack([
+                np.repeat(1, zxof),
+                np.repeat(-1, zxof),
+            ])
+            if WBG is not None:
+                ztweights = np.asarray(WBG)[sampled_indices]
+                if indivflips:
+                    ztweights = np.hstack([ztweights, ztweights])
+                if not harp:
+                    ztweights = ztweights / np.sum(ztweights)
 
         if weights_mode != None:
             weitarg = out_bind if weights_bind else out
@@ -732,16 +898,64 @@ def TridentTrainer(
 
         tidx, fidx = BatchMaker(ztrange, ztrem, ztspl, batchsize, 
                                 zfalip, sepflips, indivflips, 
-                                WBG, harp, tweights, ztbatchs)
+                                WBG, harp, ztweights, ztbatchs)
+
+        epoch_inps, epoch_out = inps, out
+        epoch_std, epoch_weights, epoch_bind = out_std, out_weights, out_bind
+        if mirror_tracks is not None:
+            base_indices = np.concatenate(tidx)
+            if base_indices.size == 0:
+                raise ValueError("Cannot create mirror augmentations from an empty training epoch.")
+            if fidx is None:
+                base_flip_flags = None
+            elif indivflips:
+                base_flip_flags = np.concatenate(fidx)
+            else:
+                base_flip_flags = np.concatenate([
+                    np.full(len(batch), flip_flag, dtype=np.int8)
+                    for batch, flip_flag in zip(tidx, fidx)
+                ])
+
+            base_inps = [_take_examples(inp, base_indices) for inp in inps]
+            if flips is not None:
+                base_inps = _flip_inputs_by_sample(base_inps, flips, base_flip_flags)
+            base_out = _take_examples(out, base_indices)
+            base_std = _take_examples(out_std, base_indices)
+            base_weights = _take_examples(out_weights, base_indices)
+            base_bind = _take_examples(out_bind, base_indices)
+
+            mirrored_inps = _mirror_inputs(base_inps, mirror_tracks)
+            epoch_inps = [
+                _concat_examples(original, mirrored)
+                for original, mirrored in zip(base_inps, mirrored_inps)
+            ]
+            epoch_out = _concat_examples(base_out, -base_out)
+            epoch_std = _concat_examples(base_std, base_std)
+            epoch_weights = _concat_examples(base_weights, base_weights)
+            epoch_bind = _concat_examples(base_bind, base_bind)
+
+            order = np.random.permutation(len(epoch_out))
+            epoch_inps = [_permute_examples(inp, order) for inp in epoch_inps]
+            epoch_out = _permute_examples(epoch_out, order)
+            epoch_std = _permute_examples(epoch_std, order)
+            epoch_weights = _permute_examples(epoch_weights, order)
+            epoch_bind = _permute_examples(epoch_bind, order)
+            tidx = [
+                order[start:start + batchsize]
+                for start in range(0, order.size, batchsize)
+            ]
+            fidx = None
+            tra_out, tra_bind = epoch_out, epoch_bind
 
         model.train()
 
         for ib, b, in enumerate(tidx):
 
-            inps_b, out_b, out_std_b, out_weights_b, out_bind_b = BatchData(b, inps, 
-                                                                            out, out_std, out_weights, out_bind)            
+            inps_b, out_b, out_std_b, out_weights_b, out_bind_b = BatchData(
+                b, epoch_inps, epoch_out, epoch_std, epoch_weights, epoch_bind
+            )
 
-            if flips != None:
+            if flips != None and mirror_tracks is None:
                 if indivflips: 
                     inps_b = IndivFlipper(inps_b, flips, fidx[ib])
                 elif fidx[ib] == -1: inps_b = BatchFlipper(inps_b, flips)
@@ -767,8 +981,9 @@ def TridentTrainer(
             loss.backward()
             optimizer.step()
             
-            if ib == 0 and pred_b.shape != out_b.shape: 
-                    print(f'WARNING: SHAPES DONT MATCH! Actual {out_b.shape}, Pred {pred_b.shape}')
+            if not shape_warning_emitted and pred_b.shape != out_b.shape:
+                print(f'WARNING: SHAPES DONT MATCH! Actual {out_b.shape}, Pred {pred_b.shape}')
+                shape_warning_emitted = True
 
             #------------------------------------------------
         
@@ -805,6 +1020,13 @@ def TridentTrainer(
                         pred_b = model(*inps_b).cpu().detach()
 
                         metbatches.append([pred_b, out_b, out_std_b, out_weights_b, out_bind_b])
+                        if mirror_tracks is not None:
+                            mirrored_inps_b = _mirror_inputs(inps_b, mirror_tracks)
+                            mirrored_pred_b = model(*mirrored_inps_b).cpu().detach()
+                            metbatches.append([
+                                mirrored_pred_b, -out_b, out_std_b,
+                                out_weights_b, out_bind_b,
+                            ])
             
 
                 pred_mbs = np.vstack([mb[0].numpy() for mb in metbatches])
@@ -964,10 +1186,10 @@ def BatchMaker_BW_Torch(x, batchsize, make_full=False, fill=None, in_order=False
 
 def BatchData_BW(batchidx, inps, out, out_std, out_weights): 
         
-        inps_b = [inp[batchidx] for inp in inps]
+        inps_b = [_take_examples(inp, batchidx) for inp in inps]
         outers = []
         for outx in [out, out_std, out_weights]: 
-            if outx is not None: outers.append(outx[batchidx])
+            if outx is not None: outers.append(_take_examples(outx, batchidx))
             else: outers.append(None)
             
         return inps_b, *outers
@@ -976,8 +1198,8 @@ def TridentTrainer_BW(
     
     model, 
 
-    inps, out, out_std = None, 
-    out_bind = None, bin_sizes = None, bw_mode = 'recip', 
+    inps, out, out_std = None,
+    out_bind = None, bin_sizes = None, bw_mode = 'recip',
 
     Split = None, flips = None, 
 
@@ -990,15 +1212,18 @@ def TridentTrainer_BW(
     metrics_mode = None, smallest = None, trainmetrics = False,
     batchsize = 128, batchsize_infer = None, opt = Adam, learningrate = 0.001, maxepochs = 20, patience = 5, 
     pathname = None, statusprints = True, returnmodel = False, pickup = False,
-    savebytrain = False, seed = None, dtypo = torch.float
+    savebytrain = False, seed = None, dtypo = torch.float, mirror = False
     ):
 
     seed_used = _set_trident_seed(seed)
+    shape_warning_emitted = False
 
     '''
     Started: 2025-12-15
     
     This version weighs the observations by bin weights per epoch and applies the weights to metrics that use the weights. 
+    mirror=True negates every input track; a list selects input track indices.
+    Mirrored examples also negate all output tracks and are shuffled into training batches.
     No more loss_bind since we are doing weighting instead of local error based metrics. 
     
     Epoch Sampling is either by using weights or Harpoon 
@@ -1016,6 +1241,7 @@ def TridentTrainer_BW(
 
     #-------------------------------------------
     if isinstance(inps, list) is False: inps = [inps]
+    mirror_tracks = _normalize_mirror(mirror, inps)
 
     if metrics_mode == None: metrics_mode = loss_mode
     if smallest == None: smallest = se.metrics_smallest[metrics_mode[0]]
@@ -1130,6 +1356,16 @@ def TridentTrainer_BW(
             tra_out, tra_wei = [torch.vstack([x, x]) for x in [tra_out, tra_wei]]
             if tra_std is not None: tra_std = torch.vstack([tra_std, tra_std])
             tra_inp = [torch.vstack([x, torch.flip(x, dims = F)]) for x, F in zip(tra_inp, flips)]
+
+        if mirror_tracks is not None:
+            mirrored_inps = _mirror_inputs(tra_inp, mirror_tracks)
+            tra_inp = [
+                _concat_examples(original, mirrored)
+                for original, mirrored in zip(tra_inp, mirrored_inps)
+            ]
+            tra_out = _concat_examples(tra_out, -tra_out)
+            tra_wei = _concat_examples(tra_wei, tra_wei)
+            tra_std = _concat_examples(tra_std, tra_std)
         
         tidx = BatchMaker_BW_Torch(len(tra_out), batchsize = batchsize, make_full=True, in_order = False)
 
@@ -1155,8 +1391,9 @@ def TridentTrainer_BW(
             loss.backward()
             optimizer.step()
             
-            if ib == 0 and pred_b.shape != tra_out_b.shape and e == 0: 
+            if not shape_warning_emitted and pred_b.shape != tra_out_b.shape:
                 print(f'WARNING: SHAPES DONT MATCH! Actual {tra_out_b.shape}, Pred {pred_b.shape}')
+                shape_warning_emitted = True
 
             #-------------------------------------------
 
@@ -1217,6 +1454,12 @@ def TridentTrainer_BW(
                         pred_b = model(*ev_inp_b)
 
                         metbatches.append([pred_b, ev_out_b, ev_std_b, ev_wei_b])
+                        if mirror_tracks is not None:
+                            mirrored_inps_b = _mirror_inputs(ev_inp_b, mirror_tracks)
+                            mirrored_pred_b = model(*mirrored_inps_b)
+                            metbatches.append([
+                                mirrored_pred_b, -ev_out_b, ev_std_b, ev_wei_b,
+                            ])
 
                 pred_mbs = torch.cat([mb[0] for mb in metbatches], dim = 0)
                 out_mbs = torch.cat([mb[1] for mb in metbatches], dim = 0)
@@ -1248,6 +1491,402 @@ def TridentTrainer_BW(
     
     return (metrics, mod) if returnmodel else metrics
 
+
+def _sample_one_per_grouped_chunk(indices, groups, times, chunk_size):
+    """Choose one time-ordered index from each chunk within each group."""
+    indices = np.asarray(indices)
+    groups = np.asarray(groups)
+    times = np.asarray(times)
+
+    if indices.ndim != 1 or not np.issubdtype(indices.dtype, np.integer):
+        raise ValueError("Split indices must be a one-dimensional integer array.")
+    if groups.ndim != 1 or times.ndim != 1 or groups.size != times.size:
+        raise ValueError("Groups and times must be one-dimensional arrays of equal length.")
+    if isinstance(chunk_size, (bool, np.bool_)) or not isinstance(
+        chunk_size, (int, np.integer)
+    ) or chunk_size < 1:
+        raise ValueError("chunk_size must be a positive integer.")
+    if indices.size == 0:
+        return indices.copy()
+    if np.any(indices < 0) or np.any(indices >= groups.size):
+        raise IndexError("Split indices fall outside the group/time arrays.")
+
+    selected_times = times[indices]
+    if np.issubdtype(times.dtype, np.datetime64) and np.isnat(selected_times).any():
+        raise ValueError("Sample times must not contain NaT.")
+    if np.issubdtype(times.dtype, np.number) and not np.isfinite(selected_times).all():
+        raise ValueError("Sample times must be finite.")
+
+    _, group_ids = np.unique(groups[indices], return_inverse=True)
+    selected = []
+    for group_id in range(group_ids.max() + 1):
+        group_indices = indices[group_ids == group_id]
+        group_indices = group_indices[
+            np.argsort(times[group_indices], kind="stable")
+        ]
+        for start in range(0, group_indices.size, chunk_size):
+            chunk = group_indices[start:start + chunk_size]
+            selected.append(np.random.choice(chunk))
+
+    return np.asarray(selected, dtype=indices.dtype)
+
+
+def TridentTrainer_X(
+    
+    model, 
+
+    inps, out, out_std = None, out_weights = None,
+    out_bind = None, bin_sizes = None, bw_mode = 'recip', 
+
+    Split = None, flips = None, 
+
+    EUS_prop = None, EUS_mode = 'recip', EUS_replace = False, boost = False,
+    OEN_train = None, OEN_eval = None, OEN_groups = None, OEN_times = None,
+
+    mod_init_mode = None, duds = 0, poors = None,
+
+    loss_mode = trident_loss_mode_default(),
+    metrics_mode = None, smallest = None, trainmetrics = False,
+    batchsize = 128, batchsize_infer = None, opt = Adam, learningrate = 0.001, maxepochs = 20, patience = 5, 
+    pathname = None, statusprints = True, returnmodel = False, pickup = False,
+    savebytrain = False, seed = None, dtypo = torch.float, mirror = False
+    ):
+
+    '''
+    Bin-aware trainer with optional per-group, time-ordered one-in-N sampling.
+    For time series, OEN groups observations by symbol, orders each symbol's
+    windows by OEN_times, divides them into consecutive chunks of N windows,
+    and randomly selects one window per chunk. Thus OEN_train=5 trains on
+    about one fifth of each symbol's windows per epoch, with independently
+    chosen windows per symbol. Training selections are redrawn each epoch; a
+    partial final chunk contributes one window. OEN_eval selects once and
+    reuses its sample for consistent metrics. OEN_groups and OEN_times must
+    align with the full observation arrays. Mirroring negates selected input
+    tracks and targets while preserving the original bin bindings.
+    '''
+
+    seed_used = _set_trident_seed(seed)
+    shape_warning_emitted = False
+
+    if batchsize_infer is None: batchsize_infer = batchsize
+
+    if (OEN_groups is None) != (OEN_times is None):
+        raise ValueError("OEN_groups and OEN_times must be provided together.")
+    if OEN_groups is not None:
+        OEN_groups = np.asarray(OEN_groups)
+        OEN_times = np.asarray(OEN_times)
+        if (
+            OEN_groups.ndim != 1
+            or OEN_times.ndim != 1
+            or OEN_groups.size != len(out)
+            or OEN_times.size != len(out)
+        ):
+            raise ValueError(
+                "OEN_groups and OEN_times must be one-dimensional and align with out."
+            )
+    if (OEN_train is not None or OEN_eval is not None) and OEN_groups is None:
+        raise ValueError(
+            "Per-group OEN sampling requires OEN_groups and OEN_times."
+        )
+    if out_weights is not None and len(out_weights) != len(out):
+        raise ValueError("out_weights must align with the observations in out.")
+    if out_bind is None and out_weights is None:
+        raise ValueError("Provide either out_bind or explicit out_weights.")
+    if (EUS_prop is not None or boost) and out_bind is None:
+        raise ValueError("EUS_prop and boost require out_bind.")
+
+    if statusprints == True: statusprints = 1
+    if statusprints == False: statusprints = None
+
+    collectpredictions = False
+
+    #-------------------------------------------
+    if isinstance(inps, list) is False: inps = [inps]
+    mirror_tracks = _normalize_mirror(mirror, inps)
+
+    if metrics_mode == None: metrics_mode = loss_mode
+    if smallest == None: smallest = se.metrics_smallest[metrics_mode[0]]
+    
+    if duds is None: duds = 0
+    metrics = {'Train': [], 'Validation': [], 'duds': int(duds)}
+    counter = 0
+    e = 0
+    #-------------------------------------------
+    
+    pn = pathname
+    if pathname == None: 
+        pn = 'Temp_TB_' + str(np.random.randint(100000, 999999))
+        pickup = False
+    
+    pnMo, pnMe = pn + '_Mod.pt', pn + '_Met.p'
+
+    if pickup and os.path.isfile(pnMe):
+        try:
+            metrics = pickle.load(open(pnMe, 'rb'))
+            duds = int(metrics.get('duds', duds))
+            metrics['duds'] = duds
+            model = LoadTorch(pnMo)
+            f = np.nanargmin if smallest else np.nanargmax
+            bestat = f(metrics['Validation'])
+            counter = len(metrics['Validation']) - bestat - 1
+            best = metrics['Validation'][bestat]
+            e = len(metrics['Validation']) - 1
+        except Exception as ex:
+            print(f"failed at : {pnMe}")
+            metrics = {'Train': [], 'Validation': [], 'duds': int(duds)}
+            counter = 0
+            e = 0
+            best = np.inf if smallest else -np.inf
+            if mod_init_mode is not None:
+                print('Reinitializing model due to failed load.')
+                model = mod_init_mode[0](model, **mod_init_mode[1])
+        
+        if metrics.get('terminated', False):
+            print('Was previously terminated')
+            return (metrics, model) if returnmodel else metrics
+
+    #-------------------------------------------
+    
+    torch.set_printoptions(precision=6)
+    
+    model = model.to(device)
+    optimizer = opt(model.parameters(), lr = learningrate)
+
+    if trainmetrics != True: collectpredictions = False
+    
+    if torch.is_tensor(inps[0]) == False: 
+
+        inps = [torch.from_numpy(d).to(device,  dtype = dtypo) for d in inps]
+        out = torch.from_numpy(out).to(device,  dtype = dtypo)
+        if out_std is not None: out_std = torch.from_numpy(out_std).to(device,  dtype = dtypo)
+    if out_weights is not None:
+        out_weights = torch.as_tensor(out_weights, device=device, dtype=dtypo)
+
+    #-------------------------------------------
+
+    if isinstance(flips, list) and len(flips) < len(inps):  
+        if len(flips) < len(inps): 
+            flips = flips + [None] * (len(inps) - len(flips))
+
+
+    epo_v = 2 if flips != None else 1  
+
+    unique_bins = (
+        [np.unique(out_bind[:, g]) for g in np.arange(out_bind.shape[1])]
+        if out_bind is not None else None
+    )
+
+    boost_weights = None
+
+
+    bw_base = (
+        {x: bu.BinWeights(out_bind[y], bin_sizes = bin_sizes, mode = bw_mode)
+         for x, y in zip(['Train', 'Validation'], [Split[0], Split[1]])}
+        if out_bind is not None else None
+    )
+    
+    batchidx_base = {x: BatchMaker_BW_Torch(len(out[y]), batchsize = batchsize_infer, 
+                                            make_full=False, in_order = True)
+                     for x, y in zip(['Train', 'Validation'], [Split[0], Split[1]])}
+
+    if OEN_eval is not None:
+        eval_splits = {
+            x: _sample_one_per_grouped_chunk(y, OEN_groups, OEN_times, OEN_eval)
+            for x, y in zip(['Train', 'Validation'], [Split[0], Split[1]])
+        }
+    else:
+        eval_splits = None
+
+    while counter < patience - 1 and e < maxepochs - 1: 
+
+        tspl = Split[0]
+        bw_train = bw_base['Train'] if bw_base is not None else None
+        tra_bind = out_bind[tspl] if out_bind is not None else None
+        tra_out = out[tspl]
+
+        if OEN_train is not None: 
+            tspl = _sample_one_per_grouped_chunk(
+                tspl, OEN_groups, OEN_times, OEN_train
+            )
+            tra_out = out[tspl]
+            if EUS_prop is not None: 
+                tra_bind = out_bind[tspl]
+                bw_train = bu.BinWeights(tra_bind, bin_sizes = bin_sizes, mode = bw_mode)     
+
+        if EUS_prop is not None:
+            
+            tspl = EpochUndersampler_BW(bw_train, tspl, tra_bind, bin_sizes,
+                                        EUS_prop, EUS_mode, boost_weights = boost_weights, 
+                                        counter = counter, patience = patience, 
+                                        replace = EUS_replace, tra_out = tra_out)
+        
+        #-------------------------------------------
+        tra_bind = out_bind[tspl] if out_bind is not None else None
+        if out_weights is None:
+            tra_wei = bu.BinWeights(tra_bind, bin_sizes = bin_sizes, mode = bw_mode)
+            tra_wei = torch.from_numpy(tra_wei).to(device, dtype=dtypo)
+        else:
+            tra_wei = out_weights[torch.as_tensor(tspl, device=device)]
+        #-------------------------------------------
+        tspl = torch.as_tensor(tspl, device=device)
+        tra_out = out[tspl]
+        tra_std = out_std[tspl] if out_std is not None else None
+        tra_inp = [x[tspl] for x in inps]
+        #-------------------------------------------
+
+        if flips is not None: 
+            tra_out, tra_wei = [torch.vstack([x, x]) for x in [tra_out, tra_wei]]
+            if tra_std is not None: tra_std = torch.vstack([tra_std, tra_std])
+            tra_inp = [torch.vstack([x, torch.flip(x, dims = F)]) for x, F in zip(tra_inp, flips)]
+            if tra_bind is not None:
+                tra_bind = np.concatenate((tra_bind, tra_bind), axis=0)
+
+        if mirror_tracks is not None:
+            mirrored_tra_inp = _mirror_inputs(tra_inp, mirror_tracks)
+            tra_inp = [
+                torch.cat((original, mirrored), dim=0)
+                for original, mirrored in zip(tra_inp, mirrored_tra_inp)
+            ]
+            tra_out = torch.cat((tra_out, -tra_out), dim=0)
+            if tra_std is not None:
+                tra_std = torch.cat((tra_std, tra_std), dim=0)
+            if tra_bind is not None:
+                tra_bind = np.concatenate((tra_bind, tra_bind), axis=0)
+            if out_weights is None and tra_bind is not None:
+                tra_wei = torch.from_numpy(
+                    bu.BinWeights(tra_bind, bin_sizes=bin_sizes, mode=bw_mode)
+                ).to(device, dtype=dtypo)
+            elif tra_wei is not None:
+                tra_wei = torch.cat((tra_wei, tra_wei), dim=0)
+        
+        tidx = BatchMaker_BW_Torch(len(tra_out), batchsize = batchsize, make_full=True, in_order = False)
+
+        used = []
+
+        model.train()
+
+        for ib, b, in enumerate(tidx):
+
+            tra_inp_b, tra_out_b, tra_std_b, tra_wei_b = BatchData_BW(b, tra_inp, tra_out, tra_std, tra_wei)            
+
+            lm_args = copy.deepcopy(loss_mode[1])
+            if tra_wei_b is not None: lm_args.update({'weights': tra_wei_b})
+            if tra_std_b is not None: lm_args.update({'std': tra_std_b})
+
+            #-------------------------------------------
+
+            optimizer.zero_grad()
+
+            pred_b = model(*tra_inp_b)
+
+            loss = loss_mode[0](pred_b, tra_out_b, **lm_args)
+            loss.backward()
+            optimizer.step()
+            
+            if not shape_warning_emitted and pred_b.shape != tra_out_b.shape:
+                print(f'WARNING: SHAPES DONT MATCH! Actual {tra_out_b.shape}, Pred {pred_b.shape}')
+                shape_warning_emitted = True
+
+            #-------------------------------------------
+
+            if boost: 
+                yex = [x for x in [tra_out_b, pred_b.detach()]]
+                if out_std is not None: yex.extend(tra_std_b)
+                used.append(yex)
+        
+        if boost: 
+            used_outs, used_preds = [torch.cat([x[y] for x in used], dim = 0).cpu().numpy() for y in [0, 1]]
+            if out_std is not None: used_std = torch.cat([x[2] for x in used], dim = 0).cpu().numpy()
+            else: used_std = None
+            used_idx = torch.hstack(tidx).cpu().numpy()
+            used_bind = tra_bind[used_idx]
+
+            boost_weights = LossWeights_Collect(used_outs, used_preds, used_std, used_bind, 
+                                                out_bind[Split[0]],                             # NEED TO DO THIS
+                                                metrics_mode, unique_bins)
+
+        if trainmetrics == False: metrics['Train'].append(np.nan)
+
+        with torch.no_grad():
+            model.eval()
+            
+            q = [['Train', Split[0]], ['Validation', Split[1]]]
+            a = 0 if trainmetrics and collectpredictions != True else 1
+            
+            for iu, u in enumerate(q[a:]): 
+
+                ev_spl = u[1] if eval_splits is None else eval_splits[u[0]]
+                ev_wei = (
+                    bw_base[u[0]] if out_weights is None else
+                    out_weights[torch.as_tensor(ev_spl, device=device)]
+                )
+                ev_idx = batchidx_base[u[0]]
+                if OEN_eval is not None: 
+                    if out_weights is None:
+                        ev_bind = out_bind[ev_spl]
+                        ev_wei = bu.BinWeights(ev_bind, bin_sizes = bin_sizes, mode = bw_mode)
+                    ev_idx = BatchMaker_BW_Torch(len(ev_spl), batchsize = batchsize_infer, 
+                                                 make_full=False, in_order = True)
+
+                ev_spl = torch.as_tensor(ev_spl, device=device)
+                ev_wei = torch.as_tensor(ev_wei, device=device, dtype=dtypo)
+
+                ev_out = out[ev_spl]
+                ev_std = out_std[ev_spl] if out_std is not None else None
+                ev_inp = [x[ev_spl] for x in inps]
+                
+
+                metbatches = []
+
+                for yt in range(epo_v):
+
+                    if yt == 1: ev_inp = [torch.flip(x, dims = F) for x, F in zip(ev_inp, flips)]
+
+                    for ib, b in enumerate(ev_idx): 
+
+                        ev_inp_b, ev_out_b, ev_std_b, ev_wei_b = BatchData_BW(b, ev_inp, ev_out, ev_std, ev_wei)            
+                        pred_b = model(*ev_inp_b)
+
+                        metbatches.append([pred_b, ev_out_b, ev_std_b, ev_wei_b])
+                        if mirror_tracks is not None:
+                            mirrored_ev_inp_b = _mirror_inputs(ev_inp_b, mirror_tracks)
+                            mirrored_pred_b = model(*mirrored_ev_inp_b)
+                            metbatches.append([
+                                mirrored_pred_b,
+                                -ev_out_b,
+                                ev_std_b,
+                                ev_wei_b,
+                            ])
+
+                pred_mbs = torch.cat([mb[0] for mb in metbatches], dim = 0)
+                out_mbs = torch.cat([mb[1] for mb in metbatches], dim = 0)
+
+                mm_args = copy.deepcopy(metrics_mode[1])
+                if ev_std is not None: 
+                    std_mbs = torch.cat([mb[2] for mb in metbatches], dim = 0)
+                    mm_args.update({'std': std_mbs})
+                
+                if ev_wei is not None: 
+                    wei_mbs = torch.cat([mb[3] for mb in metbatches], dim = 0)
+                    mm_args.update({'weights': wei_mbs})                
+
+                metrics[u[0]].append(metrics_mode[0](pred_mbs, out_mbs, **mm_args).cpu().item())
+        
+        #-------------------------------------------
+        if e <= 1: best = np.nan_to_num(metrics["Validation"][e])
+        model, best, counter, duds, stop = EndEpoch(
+            model=model, metrics=metrics, e=e, best=best, counter=counter, smallest=smallest,
+            pnMo=pnMo, pnMe=pnMe, pn=pn, patience=patience,
+            pred_mbs=pred_mbs, duds=duds, mod_init_mode=mod_init_mode,
+            statusprints=statusprints, savebytrain=savebytrain, poors=poors)
+        if stop: break
+        e += 1
+    
+    if returnmodel == True: mod = LoadTorch(pnMo)
+    if pathname == None: os.remove(pnMo), os.remove(pnMe)
+    if torch.cuda.is_available(): torch.cuda.empty_cache()
+    
+    return (metrics, mod) if returnmodel else metrics
 
 
 #===========================================================
