@@ -2087,7 +2087,7 @@ def TridentCanScorer(algo, algo_args,
                      trainer = TridentTrainer, trainer_args = {}, smallest = None,
                      pathname = None, returnmodel = False,
 
-                     get_predictions = True, pred_rewrite = False, add_pred_args = {}, 
+                     get_predictions = False, pred_rewrite = False, add_pred_args = {}, 
                      metrics_mode = None, use_sampleweights = False,
                      score_predictions = False,
                      score_on = 2, score_only = False): 

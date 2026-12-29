@@ -213,6 +213,7 @@ class _SubMimic(nn.Module):
                 "ck_i": None,
                 "skip_first_conv": skip_first_conv,
                 "ck_base": PR_ck_base,
+                "pool_func": PR_pool_func,
                 "pk_base": PR_pk_base,
                 "pk_s": PR_pk_s,
                 "activations": activations,
@@ -270,8 +271,12 @@ class _SubMimic(nn.Module):
 class Mimic(nn.Module):
     """Combines sequence embeddings with optional multi-input and output heads.
 
-    With uncertainty_mode=True, output heads return values and positive standard
-    deviations with shape (batch, output_tracks, length, 2).
+    With uncertainty_mode=True, output heads return values and sigmoid-bounded
+    confidence scores with shape (batch, output_tracks, length, 2).
+    With tau_mode=True, output heads return sigmoid-bounded long/short action
+    weights with shape (batch, tau_count, 2, 1).
+    Set B_num to a positive integer to use that exact bottleneck width; None
+    disables the bottleneck.
     Set skip_n to an integer greater than one to pool reverse-aligned k-mer
     windows. By default, the first position of each window is retained.
     """
@@ -309,11 +314,23 @@ class Mimic(nn.Module):
         out_len=None,
         out_geom=2.0,
         uncertainty_mode=False,
+        tau_mode=False,
         skip_n=False,
         skip_pool_func=take_first_pool,
+        dropout_ext=False,
+        B_num=None,
     ):
         super(Mimic, self).__init__()
 
+        if not isinstance(dropout_ext, bool):
+            raise TypeError("dropout_ext must be a bool.")
+        if B_num is not None and (
+            isinstance(B_num, bool)
+            or not isinstance(B_num, (int, np.integer))
+        ):
+            raise TypeError("B_num must be None or a positive integer.")
+        if B_num is not None and B_num <= 0:
+            raise ValueError("B_num must be None or a positive integer.")
         if not isinstance(skip_n, (bool, int, np.integer)):
             raise TypeError("skip_n must be False or an integer greater than 1.")
         if isinstance(skip_n, bool):
@@ -324,6 +341,10 @@ class Mimic(nn.Module):
 
         if not isinstance(uncertainty_mode, bool):
             raise TypeError("uncertainty_mode must be a bool.")
+        if not isinstance(tau_mode, bool):
+            raise TypeError("tau_mode must be a bool.")
+        if tau_mode:
+            uncertainty_mode = False
         if uncertainty_mode:
             if trunc:
                 raise ValueError("uncertainty_mode requires trunc=False.")
@@ -331,6 +352,15 @@ class Mimic(nn.Module):
                 raise ValueError("uncertainty_mode cannot be combined with out_len.")
             if dim_f[2] != 1:
                 raise ValueError("uncertainty_mode requires dim_f[2] == 1.")
+        if tau_mode:
+            if trunc:
+                raise ValueError("tau_mode requires trunc=False.")
+            if out_len is not None:
+                raise ValueError("tau_mode cannot be combined with out_len.")
+            if len(dim_f) != 3 or dim_f[1] != 2 or dim_f[2] != 1:
+                raise ValueError("tau_mode requires dim_f=(T, 2, 1).")
+            if dim_f[0] <= 0:
+                raise ValueError("tau_mode requires at least one tau output.")
 
         if out_len is not None:
             if trunc:
@@ -368,10 +398,22 @@ class Mimic(nn.Module):
 
         self.trunc = trunc
         self.multi_in = multi_in
+        self.dim_i = tuple(dim_i)
         self.skip_n = int(skip_n) if skip_n else False
         self.uncertainty_mode = uncertainty_mode
+        self.tau_mode = tau_mode
+        self.tau_shape = tuple(dim_f) if tau_mode else None
         self.uncertainty_outputs = int(dim_f[0]) if uncertainty_mode else None
         self.uncertainty_length = int(dim_f[1]) if uncertainty_mode else None
+        if uncertainty_mode:
+            self.uncertainty_activation = (
+                activation_f if activation_f is not None else nn.Identity()
+            )
+        self.dropout_ext = (
+            nn.Dropout(p=0 if O_dropout is None else O_dropout)
+            if dropout_ext
+            else nn.Identity()
+        )
 
         sub_mimic_args = {
             "dim_f": dim_f,
@@ -424,6 +466,31 @@ class Mimic(nn.Module):
             dim_mid = sub_mimic.dim_mid
             mid_f = sub_mimic.mid_f
 
+        if B_num is None:
+            self.B = nn.Identity()
+        else:
+            if dim_mid[1:] != (1, 1):
+                raise ValueError(
+                    "B_num requires a sequence embedding with shape (S, 1, 1)."
+                )
+            bottleneck_filters = int(B_num)
+            self.B = nn.Sequential(
+                *tp.Prong_X(
+                    dim_i=dim_mid,
+                    dim_f=(bottleneck_filters, 1, 1),
+                    mods=2,
+                    cf_ns=cf_ns,
+                    activations=activations,
+                    norm=norm,
+                    order=order,
+                    dropout=O_dropout,
+                    activation_f=activations,
+                    out=True,
+                )
+            )
+            dim_mid = (bottleneck_filters, 1, 1)
+            mid_f = bottleneck_filters
+
         self.multi_out_shape = None
         if trunc:
             self.O = nn.Identity()
@@ -433,9 +500,15 @@ class Mimic(nn.Module):
                 "dim_f": dim_f,
                 "mods": O_mods,
                 "cf_ns": cf_ns,
-                "cf_pu": O_cf_pu_m * mid_f,
+                "cf_pu": (
+                    None if O_cf_pu_m is None else O_cf_pu_m * mid_f
+                ),
                 "activations": activations,
-                "activation_f": activation_f,
+                "activation_f": (
+                    None
+                    if uncertainty_mode or tau_mode
+                    else activation_f
+                ),
                 "norm": norm,
                 "order": order,
                 "dropout": O_dropout,
@@ -483,9 +556,28 @@ class Mimic(nn.Module):
                         1,
                         1,
                     )
+                elif tau_mode:
+                    O_args["dim_f"] = (
+                        dim_f[0] * dim_f[1] * dim_f[2],
+                        1,
+                        1,
+                    )
                 self.O = nn.Sequential(*tp.Prong_X(**O_args))
 
     def forward(self, x):
+        if x.ndim != 4:
+            raise ValueError(
+                f"Expected a 4D input tensor, got shape {tuple(x.shape)}."
+            )
+        input_length = self.dim_i[1]
+        if x.shape[2] < input_length:
+            raise ValueError(
+                f"Input sequence length {x.shape[2]} is shorter than "
+                f"configured dim_i sequence length {input_length}."
+            )
+        if x.shape[2] > input_length:
+            x = x[:, :, -input_length:, :]
+
         if self.multi_in:
             x = torch.cat(
                 [
@@ -505,6 +597,9 @@ class Mimic(nn.Module):
                 self.skip_n,
                 self.skip_pool,
             )
+
+        x = self.B(x)
+        x = self.dropout_ext(x)
 
         if self.out_len is not None:
             if isinstance(self.O, nn.ModuleList):
@@ -546,17 +641,93 @@ class Mimic(nn.Module):
                     self.uncertainty_length,
                     2,
                 )
-            values = raw_output[..., 0]
-            standard_deviations = torch.nn.functional.softplus(raw_output[..., 1]) + 1e-6
-            return torch.stack((values, standard_deviations), dim=-1)
+            values = self.uncertainty_activation(raw_output[..., 0])
+            confidence = torch.sigmoid(raw_output[..., 1])
+            return torch.stack((values, confidence), dim=-1)
+
+        if self.tau_mode:
+            if isinstance(self.O, nn.ModuleList):
+                output = torch.cat(
+                    [
+                        head(x).reshape(x.shape[0], 1, *self.tau_shape[1:])
+                        for head in self.O
+                    ],
+                    dim=1,
+                )
+            else:
+                output = self.O(x).reshape(x.shape[0], *self.tau_shape)
+            return torch.sigmoid(output)
 
         if isinstance(self.O, nn.ModuleList):
-            return torch.cat(
+            output = torch.cat(
                 [
                     head(x).reshape(x.shape[0], 1, *self.multi_out_shape)
                     for head in self.O
                 ],
                 dim=1,
+            )
+        else:
+            output = self.O(x)
+        return output
+
+
+class MimicDense(nn.Module):
+    """Apply a Mimic output-head stack to post-PR embeddings."""
+
+    def __init__(
+        self,
+        dim_i,
+        dim_f=(1, 1, 1),
+        O_mods=3,
+        O_cf_pu_m=1,
+        cf_ns=1,
+        activations=nn.ReLU(),
+        activation_f=None,
+        norm="batch",
+        order="before",
+        O_dropout=0.2,
+    ):
+        super().__init__()
+        dim_i = tuple(dim_i)
+        dim_f = tuple(dim_f)
+        if len(dim_i) != 3 or dim_i[1:] != (1, 1):
+            raise ValueError("MimicDense inputs must have shape (channels, 1, 1).")
+        if len(dim_f) != 3 or dim_f[1:] != (1, 1):
+            raise ValueError("MimicDense outputs must have shape (outputs, 1, 1).")
+        if dim_i[0] <= 0 or dim_f[0] <= 0:
+            raise ValueError("MimicDense channel counts must be positive.")
+        if O_mods <= 0:
+            raise ValueError("O_mods must be positive.")
+        if O_cf_pu_m is not None and O_cf_pu_m <= 0:
+            raise ValueError("O_cf_pu_m must be positive.")
+
+        self.dim_i = dim_i
+        self.dim_f = dim_f
+        self.O = nn.Sequential(
+            *tp.Prong_X(
+                dim_i=dim_i,
+                dim_f=dim_f,
+                mods=O_mods,
+                cf_ns=cf_ns,
+                cf_pu=(
+                    None
+                    if O_cf_pu_m is None
+                    else O_cf_pu_m * dim_i[0]
+                ),
+                activations=activations,
+                activation_f=activation_f,
+                norm=norm,
+                order=order,
+                dropout=O_dropout,
+                out=True,
+            )
+        )
+
+    def forward(self, x):
+        if x.ndim != 4 or tuple(x.shape[1:]) != self.dim_i:
+            raise ValueError(
+                f"Expected input shape (observations, {self.dim_i}), "
+                f"got {tuple(x.shape)}."
             )
         return self.O(x)
 
@@ -719,7 +890,11 @@ class Dual_Mimic(nn.Module):
                 "dim_f": dim_f,
                 "mods": O_mods,
                 "cf_ns": cf_ns,
-                "cf_pu": int(O_cf_pu_m * AB_mid_f),
+                "cf_pu": (
+                    None
+                    if O_cf_pu_m is None
+                    else int(O_cf_pu_m * AB_mid_f)
+                ),
                 "activations": activations,
                 "norm": norm,
                 "order": order,

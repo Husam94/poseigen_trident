@@ -22,6 +22,9 @@ Trident is organized into these modules:
 - **`prongs`** provides the `Prong_X`, `Prong_Y`, `Prong_Z`, and `Prong_W` generators for building configurable neural-network modules.
 - **`preass`** provides pre-assembled architectures, including `SimpNet`, `StandardNN`, `RegularNN`, `ChampionNN`, and `CycleNN`, as well as truncated and dual-input variants.
 - **`mimic`** provides the `Mimic` and `Dual_Mimic` sequence models.
+- **`custom_metrics`** provides `BoundedConfAError`, a confidence-weighted
+  regression loss with a wrong-sign penalty for `(prediction, confidence)`
+  model outputs.
 - **`recur`** provides the per-track recurrent `Recur` model.
 - **`utils`** provides training, prediction, feature extraction, evaluation, and data utilities, including:
   - `TridentTrainer` for training with validation, optional batch flipping, weighting, grouped time-ordered one-in-N sampling, and mirror augmentation.
